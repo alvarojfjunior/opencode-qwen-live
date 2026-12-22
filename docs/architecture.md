@@ -18,8 +18,8 @@ live services while building it (OpenCode `2.6.6`, GUI contract `1.22`,
 | `src/shared/rpc.ts` | shared contract | `QwenLive` RPC definition: methods and events (Zod). |
 | `gui/plugin.toml`, `gui/init.ts` | OpenCode Desktop window | GUI part: composer pill, `Voz (Qwen)` panel, `/voice` command, microphone capture, WAV playback. Capabilities: `microphone`, `server-rpc`. |
 
-The API key exists only in the server process. The GUI sends RPC calls and
-receives events over the OpenCode server; it never sees credentials.
+The GUI sends RPC calls and receives events over the OpenCode server. Use a
+server environment variable or key file, since inline options are shared with the GUI.
 
 ## RPC
 
@@ -33,12 +33,13 @@ whose `.json` is that envelope — the GUI unwraps the `output` property (a
 
 | Method | Input | Output | Notes |
 | --- | --- | --- | --- |
-| `start` | `{ sessionID, fresh? }` | `{ callID, model, voice, call, previous[], notices? }` | Resolves after the Qwen session is updated and ready. Ends any call active in that location first. |
+| `start` | `{ sessionID, fresh?, handsFree? }` | `{ callID, handsFree, model, voice, call, previous[], notices? }` | Requires the server option for continuous input. Resolves after the Qwen session is ready. |
 | `stop` | `{ callID }` | `{ stopped }` | Idempotent. |
-| `status` | `{}` | `{ signedIn, source?, host?, model?, voice?, callID?, sessionID? }` | Never returns the key. |
+| `status` | `{}` | `{ signedIn, handsFree, source?, host?, model?, voice?, callID?, sessionID? }` | Never returns the key. |
 | `alive` | `{ callID }` | `{ active }` | Heartbeat from the owning window (GUI sends it every 5 s). Calls without a heartbeat for 30 s are reaped. |
 | `say` | `{ callID, text }` | `{ sent }` | Injects a typed user message into the voice conversation (queued behind the current response). |
 | `pushTurn` | `{ callID, audioBase64 }` | `{ sent }` | Base64 PCM16 mono 16 kHz; appended in ~24 KB frames with short pauses, then commit + response. Returns `false` when another round is in flight. |
+| `appendAudio` | `{ callID, audioBase64 }` | `{ sent }` | Hands-free only. Short PCM16 mono 16 kHz frames, including during a reply; Qwen commits turns automatically. |
 
 Events are emitted through the RPC registration and arrive in the GUI through
 `Server.OnEvent("rpc.qwenlive.")`. Each `ServerEvent` has `type`
@@ -49,7 +50,8 @@ host event bus — the GUI unwraps both).
 | --- | --- | --- |
 | `state` | `{ callID, state: connecting\|live\|closed\|error, message? }` | Call lifecycle. |
 | `transcript` | `{ callID, role: user\|assistant, text, final, replace? }` | `final` lines are complete. Non-final with `replace: true` is a partial snapshot that replaces the in-progress line (user ASR); without `replace` it is a delta to append (assistant transcript). |
-| `audio` | `{ callID, dataBase64, final }` | Reply audio deltas (PCM16 mono 24 kHz base64). `final: true` (empty data) marks the end of a response; the GUI then wraps and plays the buffered reply. |
+| `audio` | `{ callID, dataBase64, final }` | PCM16 mono 24 kHz base64. The GUI plays deltas immediately in hands-free mode or buffers them until `final` for push-to-talk. |
+| `interrupt` | `{ callID }` | Discard queued playback immediately. |
 | `activity` | `{ callID, scope: "voice"\|"main", busy, label? }` | Voice round activity (`greeting`, `thinking`, `speaking`) and coding-session activity (tool label, e.g. `reading files`). |
 | `task` | `{ callID, taskID, text, status: queued\|running\|done\|failed\|cancelled, detail? }` | A brief handed to the coding session and its outcome. |
 
@@ -86,9 +88,26 @@ output PCM 24 kHz mono.
 1. Connect. Upstream sends `session.created`.
 2. Client sends one hub-owned `session.update` with `modalities:["text","audio"]`,
    `voice`, formats, `instructions`, `temperature: 0.7`, `turn_detection: null`
-   (push-to-talk) and the seven tools.
+   (push-to-talk) or `{type: "smart_turn_v2"}` (hands-free) and the enabled tools.
 3. Upstream replies `session.updated`; `QwenRealtime.connect()` resolves only
    then (15 s timeout). Any `error` during the handshake rejects the call.
+
+### Continuous audio
+
+After the user selects a device mode and `start` confirms hands-free, the
+window spawns a fixed Python program from `gui/stream.ts` with isolated imports.
+The host supervises it and limits it to 120 s. The server has an independent
+deadline. The helper uses only stdin/stdout and the default sound devices.
+It emits 60 ms frames (1,920 bytes, no base64 padding) and renders 20 ms at
+a time. The GUI sends one RPC at a time and combines up to three pending frames.
+It stops on sustained backpressure, a stalled microphone or a rejected frame.
+
+Qwen owns turn detection. On `input_audio_buffer.speech_started`, clear queued
+playback and pending function calls. Ignore old response frames until the next
+`response.created`, then check response IDs. A `turn_invalid` stop releases the
+speech queue without waiting for a response. Tools run only on completed rounds.
+A new user turn invalidates an in-flight tool's follow-up; work already sent to
+OpenCode continues. System announcements cannot dispatch new tool calls.
 
 ### Tools
 

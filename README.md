@@ -13,10 +13,11 @@ You can keep typing in the session while the call is on.
 ## Features
 
 - **Voice calls on your OpenCode session.** One click on the **🎙 Voz Qwen** pill (or `/voice`) starts a realtime call with the Qwen voice model, bound to the session you are looking at.
+- **Optional hands-free conversation.** Use headphones to interrupt a streaming reply by speaking, or choose speakers to mute the mic during playback. Push-to-talk remains the default.
 - **It works while you talk.** Requests go to your session's inbox; ask "how is it going?", redirect it mid-task ("steer"), or say "stop" to cancel the current work.
 - **Speaks outcomes back.** When the session finishes, fails or is cancelled, the result is announced by voice.
-- **Approve permissions by voice.** Pending permission requests are read out; answer "once", "always" or "reject" and the agent continues.
-- **Remembers the last call.** Finished turns are persisted per coding session and quoted as context on the next call.
+- **Permission handling.** In push-to-talk you can answer "once", "always" or "reject" unless `voicePermissions` is disabled. Hands-free calls always leave permission decisions in OpenCode.
+- **Optional call history.** Finished turns can be saved per coding session and quoted as context on the next call.
 - **Your key stays on the server.** The API key lives on the OpenCode server side; the desktop window only talks RPC.
 - **Qwen only, by design.** Token Plan endpoint by default (`qwen-audio-3.0-realtime-plus`, voice `longanqian`); DashScope endpoints/models can be changed in the options.
 
@@ -26,7 +27,7 @@ You can keep typing in the session while the call is on.
 - An **Alibaba Cloud Model Studio API key**:
   - a **Token Plan** key (`sk-sp-…`) uses the default endpoint `token-plan.ap-southeast-1.maas.aliyuncs.com`;
   - a regular **DashScope** key works with `"host": "dashscope-intl.aliyuncs.com"` (model and voice availability follow DashScope's realtime catalog).
-- Microphone and speakers/headphones. **Headphones are recommended**: v1 has no echo cancellation.
+- Microphone and speakers/headphones. **Headphones are recommended** for full duplex.
 
 ## Install
 
@@ -47,13 +48,13 @@ Register the folder in your global OpenCode config `~/.config/opencode/opencode.
 }
 ```
 
-Reload OpenCode (or `opencode service restart` for the server half). On first launch OpenCode Desktop asks to enable **Qwen Voice** and lists the two capabilities it needs: `microphone` (record audio from your microphone) and `server-rpc` (call server plugin RPC methods). Approve it in **Settings → Extensions → Plugins**.
+OpenCode Desktop asks to enable **Qwen Voice** under **Settings → Extensions → Plugins**. The manifest requests `microphone` for push-to-talk, `server-rpc` for the voice session, and `process` for the optional local audio helper. Desktop asks for all three when enabling the plugin, even if you only use push-to-talk.
 
 > Any change to the GUI files (including comments) changes the plugin's approval hash and Desktop asks again — that is the host's trust model.
 
 ## Configure the API key
 
-The server part resolves the key in this order (first non-empty wins):
+If you already have `ALIYUN_TOKEN_PLAN_KEY`, set `"tokenPlanOnly": true` to use only that variable and the Singapore Token Plan host. Missing credentials fail closed. Otherwise the server resolves the key in this order (first non-empty wins):
 
 1. plugin option `apiKey` (not recommended in shared configs),
 2. environment `DASHSCOPE_API_KEY`, then `QWEN_API_KEY` (of the **OpenCode server process** — restart the service or the app after exporting one),
@@ -94,6 +95,36 @@ When no key is found, the voice panel shows a warning with the instructions abov
 
 While a call is active the composer pill reflects its state (`conectando`, `ouvindo`, `pensando`, `falando`, `ativa`).
 
+## Hands-free calls (experimental)
+
+This mode needs a local OpenCode server and Python 3 with [sounddevice](https://python-sounddevice.readthedocs.io/) on Desktop's `PATH`. Check `python.exe -I -c "import sounddevice"` on Windows or `python3 -I -c "import sounddevice"` on macOS/Linux. Install `sounddevice` in that interpreter or a virtual environment on `PATH` if needed. Linux may also need PortAudio. The plugin never installs packages.
+
+Example for Token Plan with Russian labels and replies:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [{
+    "package": "/absolute/path/to/opencode-qwen-live",
+    "options": {
+      "handsFree": true,
+      "tokenPlanOnly": true,
+      "locale": "ru",
+      "history": false,
+      "log": false,
+      "voicePermissions": false
+    }
+  }]
+}
+```
+
+1. Open `/voice` or click the microphone pill. With `handsFree` enabled this opens a mode picker. The microphone is still off.
+2. Pick **Fones de ouvido** (Наушники) for full duplex or **Alto-falantes** (Колонки) for echo protection. **Por botão** (По кнопке) keeps the original controls and needs no Python. Wait for the microphone indicator, then speak. Continuous calls skip the greeting.
+3. Try “Run the tests”, then “How is it going?” With headphones, speak over a reply to interrupt playback. The coding task keeps running until you explicitly cancel it. Permission requests need a manual decision in OpenCode.
+4. End with **Encerrar** (Завершить) or `/voice`. Closing the voice tab, switching sessions, hiding the window, losing the server connection or reaching 120 seconds also ends continuous capture.
+
+Continuous calls send microphone audio, tool results and task updates to the configured Alibaba endpoint and use your account quota. Anyone near the microphone could give the agent a task. Use a private space and review your OpenCode permissions. Tasks submitted to OpenCode remain part of its normal session history.
+
 ## Configuration reference
 
 Pass options through the object form of the `plugins` entry:
@@ -123,7 +154,12 @@ Pass options through the object form of the `plugins` entry:
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `apiKey` | — | Inline API key (read by the server part only). |
+| `handsFree` | `false` | Offer continuous microphone modes in the panel. Each call requires a selection. |
+| `locale` | `"pt"` | `"ru"` for Russian labels, greeting and voice instructions. |
+| `tokenPlanOnly` | `false` | Pin credentials to `ALIYUN_TOKEN_PLAN_KEY` and the Singapore Token Plan host. Overrides `host` and all other key sources. |
+| `voicePermissions` | `true` for push-to-talk | Set to `false` to leave decisions in OpenCode. Always disabled for continuous capture. |
+| `history` | `true` for push-to-talk, `false` for hands-free | Load recent session context, include project name/path, enable `read_coding_session`, and save/reuse voice turns. Disabling it leaves existing records intact. |
+| `apiKey` | — | Inline key. Prefer the environment or a key file: plugin options are also visible to the GUI. |
 | `apiKeyFile` | `~/.config/opencode/qwen-live.key` | File with the key (single line, quotes stripped). |
 | `keychainService` | `opencode-qwen-live` | macOS Keychain service name, or `false` to disable. |
 | `legacyHapiSettings` | `true` | Also read the key the HAPI hub saved in `~/.hapi/settings.json`. |
@@ -132,7 +168,7 @@ Pass options through the object form of the `plugins` entry:
 | `voice` | `longanqian` | System voice: `longanqian`, `longanlingxin`, `longanlingxi`, `longanxiaoxin`, `longanlufeng` (3.0 models). |
 | `instructions` | — | Appended to the built-in voice-agent prompt. |
 | `prompt` | built-in | Replace the built-in prompt with a Markdown file or a folder of sections (read at the start of every call). |
-| `log` | `true` | Write a per-call JSONL log (transcripts, tasks, tool arguments, errors — no audio, no key). |
+| `log` | `true` for push-to-talk, `false` for hands-free | Write a per-call JSONL log (transcripts, tasks, tool arguments, errors). Independent of `history`. |
 
 The built-in prompt lives in [`src/server/prompts/qwen/`](src/server/prompts/qwen) and is tuned for the Qwen tool set: concise spoken answers in the user's language (Brazilian Portuguese by default), self-contained briefs, no duplicate delegation, spoken outcomes and permission handling.
 
@@ -163,8 +199,9 @@ Commands and UI contributions:
 ```text
 OpenCode Desktop (GUI part: gui/init.ts)
   composer pill · /voice · Voz (Qwen) panel
-  Audio.StartCaptureAsync (PCM16 16 kHz mono)  ·  Audio.PlayBytesAsync (WAV from PCM16 24 kHz)
-        │  qwenlive RPC (start, pushTurn, say, alive, stop, status)  +  RPC events
+  Manual: Audio.StartCaptureAsync · Audio.PlayBytesAsync
+  Hands-free: supervised Python helper (16 kHz mic / 24 kHz playback)
+        │  qwenlive RPC (start, pushTurn, appendAudio, say, alive, stop, status) + events
         ▼
 OpenCode Server plugin (src/server/)
   index.ts      RPC handlers, speech queue, tool dispatch, call lifecycle
@@ -174,7 +211,7 @@ OpenCode Server plugin (src/server/)
         │  wss://<host>/api-ws/v1/realtime?model=qwen-audio-3.0-realtime-plus
         ▼
 Qwen-Audio-Realtime (Alibaba Cloud Model Studio)
-  turn_detection=null (push-to-talk) · voice=longanqian · tools=[7 function definitions]
+  turn_detection=null or smart_turn_v2 · voice=longanqian · enabled tools
 ```
 
 One push-to-talk turn:
@@ -190,7 +227,7 @@ More detail on the wire protocol, event handling and pitfalls (validated against
 
 ## Privacy and cost
 
-- **Key handling**: the API key is read only by the server plugin. It is never sent to the GUI, never logged, and RPC `status` returns only the source.
+- **Key handling**: use an environment variable or a key file to keep credentials out of the GUI. RPC `status` returns only the source. The helper receives PCM over pipes; the three supported key variables are cleared in its environment.
 - **Call logs**: when `log` is enabled, JSONL files are written under `~/.local/state/opencode-qwen-live/calls/` (Linux `$XDG_STATE_HOME`, Windows `%LOCALAPPDATA%`) with transcripts, task briefs, tool arguments/results and errors. No audio and no key. Set `"log": false` to disable.
 - **Network**: audio and text go to the Alibaba endpoint you configure; the tool bridge stays on your machine. The plugin does not run a tunnel or upload anything else.
 - **Billing**: voice and token usage are billed to your Alibaba Cloud account according to your plan. Keep calls focused; end them when done.
@@ -218,16 +255,18 @@ src/server/log.ts          per-call JSONL log
 src/shared/rpc.ts          RPC contract (methods + events)
 gui/plugin.toml            Desktop GUI manifest (id qwen-live, contract 1.22)
 gui/init.ts                microphone/playback/UI (window half)
+gui/stream.ts              supervised audio helper and microphone RPC queue
+gui/labels.ts              Portuguese and Russian UI strings
 test/                      unit tests
 ```
 
 ## Limitations
 
-- **Push-to-talk turns (v1).** The desktop host records a turn to a buffer and returns the bytes on stop; it does not stream PCM chunks. So the turn is sent once you stop recording, and the reply is played after the response completes. There is no continuous duplex/barge-in conversation yet. (Streaming is the next step: an embed with Web Audio or a helper process.)
+- **Push-to-talk** buffers a whole turn and reply. Continuous audio uses a separate local process because GUI contract 1.22 exposes microphone bytes only after capture stops.
 - **Desktop only.** There is no terminal UI part.
 - **One voice catalog.** `qwen-audio-3.0-realtime-plus` on the Token Plan endpoint; other models/hosts are configurable but not tested here.
-- **No echo cancellation**, so use headphones for best results.
-- **Linux/Windows**: the GUI uses only OpenCode's host audio services, so microphone/playback are expected to work anywhere Desktop runs; macOS was the validation platform. Keychain lookup only applies to macOS.
+- **No acoustic echo cancellation.** Speakers mode substitutes silence during playback and for 300 ms afterwards. Use headphones for voice interruption.
+- **Platforms:** original push-to-talk testing was on macOS. The hands-free protocol was tested with synthetic speech on Windows. Actual audio devices, Python environments and Desktop builds can vary. Keychain lookup only applies to macOS.
 
 ## Credits
 

@@ -11,10 +11,12 @@ import { readFileSync, readdirSync, statSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { canUseTool, type SessionSettings } from "./qwen"
 
 export const BUILT_IN_PROMPTS = fileURLToPath(new URL("./prompts/", import.meta.url))
 
-export interface PromptInput {
+export interface PromptInput extends SessionSettings {
+  locale?: string
   /** Path to a replacement prompt: a Markdown file, or a folder of sections. */
   override?: string
   /** Text appended as additional instructions from the user. */
@@ -32,10 +34,11 @@ export interface LoadedPrompt {
 }
 
 /** Reads a prompt from a Markdown file, or from a folder of Markdown sections in name order. */
-export function readPromptSource(source: string): string {
+export function readPromptSource(source: string, settings?: SessionSettings): string {
   const sections = statSync(source).isDirectory()
     ? readdirSync(source)
         .filter((name) => name.toLowerCase().endsWith(".md"))
+        .filter((name) => name !== "04-permissions.md" || !settings || canUseTool("process_permission_request", settings))
         .toSorted()
         .map((name) => readFileSync(path.join(source, name), "utf8"))
     : [readFileSync(source, "utf8")]
@@ -69,9 +72,27 @@ export function loadPrompt(input: PromptInput): LoadedPrompt {
       notices.push(`Could not use your Qwen voice prompt at ${source} (${reason}); using the built-in one.`)
     }
   }
-  template ??= readPromptSource(path.join(BUILT_IN_PROMPTS, "qwen"))
+  if (!template) {
+    template = readPromptSource(path.join(BUILT_IN_PROMPTS, "qwen"), input)
+      .split("\n")
+      .filter((line) => {
+        const tool = /^- `(\w+)`/.exec(line)
+        return !tool || canUseTool(tool[1], input)
+      })
+      .join("\n")
+    if (input.locale === "ru") template = template.replace("Brazilian Portuguese by default", "Russian by default")
+  }
   let text = renderPrompt(template, input.variables)
   const extra = input.extra?.trim()
   if (extra) text = `${text}\n\nAdditional instructions from the user:\n${extra}`
+  if (input.locale === "ru") {
+    text += "\nГовори по-русски коротко и естественно. Формулируй задания агенту по-русски. Примеры на других языках переводи."
+  }
+  if (!canUseTool("process_permission_request", input)) {
+    text += "\nPermissions require a manual choice in OpenCode. Ask the user to review the prompt on screen. Never decide by voice."
+  }
+  if (input.handsFree) {
+    text += "\nThe microphone is live. An interruption alone never means cancel work. Only act on explicit user requests."
+  }
   return { text, notices }
 }

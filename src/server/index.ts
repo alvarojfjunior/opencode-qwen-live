@@ -3,11 +3,12 @@ import { Plugin } from "@opencode/plugin"
 import { QwenLive } from "../shared/rpc"
 import { Bridge } from "./bridge"
 import { background, historyFrom, type HistoryEntry } from "./context"
-import { resolveCredential } from "./credentials"
+import { resolveCredential, type CredentialOptions } from "./credentials"
 import { CallLog } from "./log"
 import { loadPrompt } from "./prompt"
 import {
   AUDIO_APPEND_CHUNK_CHARS,
+  canUseTool,
   QwenError,
   QwenRealtime,
   QWEN_HOST_DEFAULT,
@@ -15,17 +16,12 @@ import {
   QWEN_VOICE_DEFAULT,
   type QwenRuntimeEvent,
   type QwenToolCall,
+  type SessionSettings,
 } from "./qwen"
 
-export interface Options {
-  /** Alibaba API key. Prefer the key file, Keychain or DASHSCOPE_API_KEY env var. */
-  apiKey?: string
-  /** Key file (single line). Default: ~/.config/opencode/qwen-live.key. */
-  apiKeyFile?: string
-  /** macOS Keychain service name. `false` disables Keychain lookup. */
-  keychainService?: string | false
-  /** Also read the key the HAPI hub saved in ~/.hapi/settings.json. Default true. */
-  legacyHapiSettings?: boolean
+export interface Options extends CredentialOptions, SessionSettings {
+  /** Desktop labels and default spoken language. */
+  locale?: "pt" | "ru"
   /** Realtime WebSocket host. Default: token-plan.ap-southeast-1.maas.aliyuncs.com. */
   host?: string
   /** Realtime model. Default: qwen-audio-3.0-realtime-plus. */
@@ -36,7 +32,7 @@ export interface Options {
   instructions?: string
   /** Replace the built-in prompt with a Markdown file or a folder of sections. */
   prompt?: string
-  /** Keep a local JSONL log of each call (default true). */
+  /** Keep a local JSONL log of each call (default off for hands-free). */
   log?: boolean
 }
 
@@ -48,6 +44,7 @@ interface ActiveCall {
   end(reason?: string): void
   /** Queue a typed user message; false when the voice layer is busy. */
   say(text: string): boolean
+  appendAudio(audioBase64: string): boolean
   /** Append a push-to-talk turn and ask the model to respond; false when empty or busy. */
   pushTurn(audioBase64: string): Promise<boolean>
 }
@@ -56,6 +53,7 @@ type SpeechTask = { kind: "instruct"; text: string; label: string } | { kind: "s
 
 /** A call whose window has not checked in for this long is treated as abandoned. */
 const ORPHAN_AFTER = 30_000
+const HANDS_FREE_LIMIT = 120_000
 /** Finished turns remembered per coding session for the next call's context. */
 const TURNS_KEPT = 30
 const NOT_CONFIGURED =
@@ -77,7 +75,8 @@ function errorText(cause: unknown): string {
 }
 
 /** Runs one function call from the voice model against the coding-session bridge. */
-async function executeTool(bridge: Bridge, call: QwenToolCall): Promise<string> {
+async function executeTool(bridge: Bridge, call: QwenToolCall, settings: SessionSettings): Promise<string> {
+  if (!canUseTool(call.name, settings)) return "This tool is disabled. Ask the user to review it in OpenCode."
   const args = call.args ?? {}
   switch (call.name) {
     case "message_coding_agent": {
@@ -98,14 +97,15 @@ async function executeTool(bridge: Bridge, call: QwenToolCall): Promise<string> 
       return bridge.permissions()
     case "process_permission_request": {
       const requestID = typeof args.requestID === "string" ? args.requestID : ""
-      const decision = args.decision === "always" || args.decision === "reject" ? args.decision : "once"
+      const decision = args.decision
+      if (decision !== "once" && decision !== "always" && decision !== "reject") throw new Error("Invalid decision")
       const message = typeof args.message === "string" && args.message.trim() ? args.message : undefined
       return bridge.replyPermission(requestID, decision, message)
     }
     case "end_call":
       return bridge.endCall()
     default:
-      return `Unknown tool "${call.name}". Available tools: message_coding_agent, check_coding_session, read_coding_session, stop_coding_work, list_permission_requests, process_permission_request, end_call.`
+      return `Unknown tool "${call.name}".`
   }
 }
 
@@ -115,8 +115,9 @@ export default Plugin.define({
     const options = ctx.options as Options
     const model = options.model?.trim() || QWEN_MODEL_DEFAULT
     const voice = options.voice?.trim() || QWEN_VOICE_DEFAULT
-    const host = options.host?.trim() || QWEN_HOST_DEFAULT
+    const host = options.tokenPlanOnly ? QWEN_HOST_DEFAULT : options.host?.trim() || QWEN_HOST_DEFAULT
     let active: ActiveCall | undefined
+    let attempt = 0
 
     // Calls outlive a window that crashes or is killed (the server is shared), so the
     // window sends heartbeats and abandoned calls are ended rather than left running.
@@ -130,6 +131,7 @@ export default Plugin.define({
         const credential = resolveCredential(options)
         return defined({
           signedIn: Boolean(credential),
+          handsFree: options.handsFree === true,
           source: credential?.source,
           host,
           model,
@@ -140,41 +142,59 @@ export default Plugin.define({
       },
 
       start: async (input, { signal, error }) => {
+        const handsFree = input.handsFree === true
+        if (handsFree && options.handsFree !== true) {
+          const message = "Hands-free mode is disabled in the server plugin options."
+          return error("rejected", message, { status: 403, message })
+        }
+        const historyEnabled = options.history ?? !handsFree
+        const settings = {
+          handsFree,
+          history: historyEnabled,
+          voicePermissions: !handsFree && options.voicePermissions !== false,
+        }
         const credential = resolveCredential(options)
-        if (!credential) return error("not_configured", NOT_CONFIGURED, { reason: NOT_CONFIGURED })
+        if (!credential) {
+          const reason = options.tokenPlanOnly ? "Set ALIYUN_TOKEN_PLAN_KEY for the OpenCode service." : NOT_CONFIGURED
+          return error("not_configured", reason, { reason })
+        }
 
         // Starting a call while another is still up (typically from a window that went away)
         // moves the call here.
+        const token = ++attempt
         active?.end("Moved to another window")
         const main = await ctx.session.get({ sessionID: input.sessionID as never }).catch(() => undefined)
         if (!main) {
           const message = "That coding session no longer exists."
           return error("rejected", message, { status: 404, message })
         }
-        const mainTitle = (main as { title?: string } | undefined)?.title
-        const history = await ctx.session
-          .context({ sessionID: input.sessionID as never })
-          .then((messages) => historyFrom(messages as readonly unknown[]))
-          .catch(() => [] as HistoryEntry[])
+        const history = historyEnabled
+          ? await ctx.session
+              .context({ sessionID: input.sessionID as never })
+              .then((messages) => historyFrom(messages as readonly unknown[]))
+              .catch(() => [] as HistoryEntry[])
+          : []
         const canonical = ctx.location.project?.canonical ?? ctx.location.directory
         const project = canonical.split(/[\\/]/).filter(Boolean).pop() ?? "project"
 
         // Voice conversations continue per coding session across calls unless a fresh one is requested.
         const linkKey = `link/${input.sessionID}`
         const turnsKey = `turns/${input.sessionID}`
-        const storedLink = await ctx.storage.get(linkKey).catch(() => undefined)
+        const storedLink = historyEnabled ? await ctx.storage.get(linkKey).catch(() => undefined) : undefined
         const storedCalls = (storedLink as { calls?: unknown } | undefined)?.calls
         const callNumber = (input.fresh || typeof storedCalls !== "number" ? 0 : storedCalls) + 1
-        await ctx.storage.set(linkKey, { calls: callNumber }).catch(() => undefined)
-        const storedTurns = input.fresh ? undefined : await ctx.storage.get(turnsKey).catch(() => undefined)
+        if (historyEnabled) await ctx.storage.set(linkKey, { calls: callNumber }).catch(() => undefined)
+        const storedTurns = !historyEnabled || input.fresh ? undefined : await ctx.storage.get(turnsKey).catch(() => undefined)
         const previous: HistoryEntry[] = Array.isArray(storedTurns) ? (storedTurns as HistoryEntry[]).slice(-TURNS_KEPT) : []
 
         // Prompts are read per call, so edits apply to the next call without restarting OpenCode.
         const loaded = loadPrompt({
+          ...settings,
+          locale: options.locale,
           override: options.prompt,
           extra: options.instructions,
           directory: ctx.location.directory,
-          variables: { project, directory: ctx.location.directory },
+          variables: historyEnabled ? { project, directory: ctx.location.directory } : { project: "current project", directory: "local" },
         })
         const instructions =
           loaded.text +
@@ -182,12 +202,19 @@ export default Plugin.define({
           background(history, undefined, undefined, 4_000)
 
         const callID = `qwen_${crypto.randomUUID()}`
-        const log = options.log === false ? undefined : new CallLog(callID)
+        if (token !== attempt || signal.aborted) {
+          return error("busy", "Call setup was cancelled.", { callID })
+        }
+        const log = (options.log ?? !handsFree) ? new CallLog(callID) : undefined
 
         // ---- per-call state ------------------------------------------------------------------
         let qwen: QwenRealtime | undefined
         let bridge: Bridge | undefined
         let roundBusy = false
+        let listening = false
+        let announcement = false
+        let turn = 0
+        let deadline: ReturnType<typeof setTimeout> | undefined
         let pendingCalls: QwenToolCall[] = []
         const speechQueue: SpeechTask[] = []
 
@@ -205,29 +232,28 @@ export default Plugin.define({
           seenAt: Date.now(),
           ended: false,
           end(reason?: string) {
-            if (entry.ended) return
-            entry.ended = true
-            if (active === entry) active = undefined
-            speechQueue.length = 0
-            pendingCalls = []
-            bridge?.close()
-            qwen?.close()
-            emitState("closed", reason)
+            finish("closed", reason)
           },
           say: sayText,
+          appendAudio(audio) {
+            if (!handsFree || entry.ended || !qwen || audio.length > 8192 || audio.length % 4 !== 0) return false
+            if (!/^[A-Za-z0-9+/]+={0,2}$/.test(audio) || Buffer.from(audio, "base64").length % 2 !== 0) return false
+            qwen.appendAudio(audio)
+            return true
+          },
           pushTurn: pushTurnAudio,
         }
 
-        /** Ends the call with an error state (startup failures, fatal protocol errors). */
-        function fail(message: string) {
+        function finish(state: "error" | "closed", message?: string) {
           if (entry.ended) return
           entry.ended = true
+          clearTimeout(deadline)
           if (active === entry) active = undefined
           speechQueue.length = 0
           pendingCalls = []
           bridge?.close()
           qwen?.close()
-          emitState("error", message)
+          emitState(state, message)
         }
 
         // ---- speech scheduling ----------------------------------------------------------------
@@ -236,6 +262,7 @@ export default Plugin.define({
         // announcements that arrive mid-response wait in speechQueue and play after it ends.
         function launch(task: SpeechTask) {
           if (entry.ended || !qwen) return
+          announcement = task.kind === "instruct"
           roundBusy = true
           emitActivity(true, task.label)
           if (task.kind === "instruct") qwen.instruct(task.text)
@@ -266,9 +293,10 @@ export default Plugin.define({
         }
 
         async function pushTurnAudio(audioBase64: string): Promise<boolean> {
-          if (entry.ended || !qwen || roundBusy) return false
+          if (handsFree || entry.ended || !qwen || roundBusy) return false
           const audio = audioBase64.trim()
           if (!audio) return false
+          announcement = false
           roundBusy = true
           emitActivity(true, "thinking")
           for (let offset = 0; offset < audio.length; offset += AUDIO_APPEND_CHUNK_CHARS) {
@@ -284,19 +312,20 @@ export default Plugin.define({
 
         // ---- model events ---------------------------------------------------------------------
         async function runToolCalls(calls: QwenToolCall[]) {
+          const started = turn
           const target = qwen
           const sessionBridge = bridge
           if (!target || !sessionBridge) return
           for (const call of calls) {
-            if (entry.ended) return
+            if (entry.ended || started !== turn) return
             let output: string
             try {
-              output = await executeTool(sessionBridge, call)
+              output = await executeTool(sessionBridge, call, settings)
             } catch (cause) {
               output = `Failed: ${errorText(cause)}`
             }
             log?.write({ type: "function-call", name: call.name, args: call.args, output })
-            if (entry.ended) return
+            if (entry.ended || started !== turn) return
             target.functionOutput(call.callID, output)
           }
           if (entry.ended) return
@@ -305,17 +334,57 @@ export default Plugin.define({
           target.createResponse()
         }
 
+        function beginSpeech() {
+          if (!handsFree || listening) return
+          // Invalidate pending tools and their follow-ups, never the coding task itself.
+          listening = true
+          turn++
+          announcement = false
+          pendingCalls = []
+          roundBusy = true
+          emit("interrupt", { callID })
+          emitActivity(true, "listening")
+        }
+
         function handleRuntimeEvent(event: QwenRuntimeEvent) {
+          if (entry.ended) return
           switch (event.kind) {
+            case "speechStarted":
+              return beginSpeech()
+            case "speechStopped":
+              if (!handsFree) return
+              listening = false
+              if (event.invalid) {
+                roundBusy = false
+                emitActivity(false)
+                flushSpeech()
+              } else {
+                emitActivity(true, "thinking")
+              }
+              return
+            case "responseCreated":
+              listening = false
+              roundBusy = true
+              return
             case "transcript":
               bridge?.voiceTranscript(event.role, event.text, event.final, event.replace)
               return
             case "functionCall":
+              // Spoken results can contain arbitrary text from the project.
+              // A report or greeting never authorizes another action.
+              if (announcement) return
               pendingCalls.push({ callID: event.callID, name: event.name, args: event.args, rawArguments: event.rawArguments })
               return
             case "responseDone": {
-              // Tell the GUI the reply's audio is complete (it plays whatever was buffered).
-              emit("audio", { callID, dataBase64: "", final: true })
+              // Qwen can announce cancellation before speech_started. Do not
+              // flush a queued report into the gap between these two frames.
+              if (handsFree && event.turnDetected) return beginSpeech()
+              if (event.status !== "completed") {
+                pendingCalls = []
+                emit("interrupt", { callID })
+              } else {
+                emit("audio", { callID, dataBase64: "", final: true })
+              }
               if (event.status === "failed") log?.write({ type: "response-failed" })
               if (pendingCalls.length > 0) {
                 const calls = pendingCalls
@@ -334,13 +403,13 @@ export default Plugin.define({
             case "error":
               log?.write({ type: "error", message: event.message, fatal: event.fatal, code: event.code })
               if (event.fatal) {
-                fail(event.message)
+                finish("error", event.message)
                 return
               }
               // Non-fatal protocol error (e.g. an invalid parameter on one request): keep the call
               // alive. If it happened before the model started answering, free the round so the
               // user can talk again.
-              if (roundBusy && pendingCalls.length === 0) {
+              if (!listening && roundBusy && pendingCalls.length === 0 && !event.message.startsWith("Transcription failed:")) {
                 roundBusy = false
                 emitActivity(false)
                 flushSpeech()
@@ -361,6 +430,7 @@ export default Plugin.define({
 
         try {
           const connected = await QwenRealtime.connect({
+            ...settings,
             apiKey: credential.apiKey,
             host,
             model,
@@ -399,6 +469,7 @@ export default Plugin.define({
                 enqueueInstruct(instruction, "speaking")
               },
               turn: (role, text) => {
+                if (!historyEnabled) return
                 previous.push({ role, text })
                 if (previous.length > TURNS_KEPT) previous.splice(0, previous.length - TURNS_KEPT)
                 void ctx.storage
@@ -410,20 +481,29 @@ export default Plugin.define({
               },
             },
             log,
+            {
+              voicePermissions: settings.voicePermissions,
+              busy: (main.time?.busy ?? 0) > (main.time?.idle ?? 0),
+            },
           )
           emitState("live")
-          // Greet first: launched directly (not queued) so the user hears the assistant as soon as the call is live.
-          launch({ kind: "instruct", text: GREETING, label: "greeting" })
+          if (handsFree) {
+            deadline = setTimeout(() => entry.end("Time limit"), HANDS_FREE_LIMIT)
+          } else {
+            const greeting = options.locale === "ru" ? "Коротко поздоровайся по-русски и предложи пользователю говорить." : GREETING
+            launch({ kind: "instruct", text: greeting, label: "greeting" })
+          }
         } catch (cause) {
           const status = cause instanceof QwenError ? (cause.status ?? 0) : 0
           const message = errorText(cause)
           log?.write({ type: "connect-failed", message })
-          fail(message)
+          finish("error", message)
           return error("rejected", message, { status, message })
         }
 
         return {
           callID,
+          handsFree,
           model,
           voice,
           call: callNumber,
@@ -449,6 +529,11 @@ export default Plugin.define({
         return { sent: active.say(input.text) }
       },
 
+      appendAudio: async (input) => {
+        if (!active || active.callID !== input.callID) return { sent: false }
+        return { sent: active.appendAudio(input.audioBase64) }
+      },
+
       pushTurn: async (input) => {
         if (!active || active.callID !== input.callID) return { sent: false }
         return { sent: await active.pushTurn(input.audioBase64) }
@@ -456,6 +541,7 @@ export default Plugin.define({
     })
 
     return async () => {
+      attempt++
       clearInterval(reaper)
       active?.end("Plugin stopped")
       active = undefined
