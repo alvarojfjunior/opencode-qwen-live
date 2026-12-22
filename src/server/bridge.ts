@@ -132,7 +132,10 @@ export class Bridge {
     readonly mainSessionID: string,
     private readonly events: BridgeEvents,
     private readonly log?: CallLog,
+    private readonly options: { voicePermissions?: boolean; busy?: boolean } = {},
   ) {
+    this.mainBusy = options.busy === true
+    if (this.mainBusy) this.events.activity("main", true)
     void this.watchSession()
   }
 
@@ -209,6 +212,9 @@ export class Bridge {
       .list({ sessionID: this.mainSessionID as never })
       .catch(() => [])) as readonly { id: string; action: string; resources: readonly string[]; message?: string }[]
     if (!requests.length) return "The coding session has no pending permission requests."
+    if (this.options.voicePermissions === false) {
+      return `${requests.length} pending permission request(s). Review them manually in OpenCode.`
+    }
     return requests
       .map(
         (request) =>
@@ -219,6 +225,7 @@ export class Bridge {
 
   /** Tool: answer a pending permission request. */
   async replyPermission(requestID: string, decision: "once" | "always" | "reject", message?: string) {
+    if (this.options.voicePermissions === false) throw new Error("Review permissions manually in OpenCode.")
     if (!requestID.trim()) throw new Error("requestID is required; use list_permission_requests to find pending ids")
     await this.ctx.permission.reply({
       sessionID: this.mainSessionID as never,
@@ -292,6 +299,10 @@ export class Bridge {
   private onMainEvent(type: string, data: Record<string, unknown>) {
     switch (type) {
       case "permission.asked": {
+        if (this.options.voicePermissions === false) {
+          this.events.announce("The coding session needs permission. Ask the user to review it on screen in OpenCode.")
+          return
+        }
         const resources = Array.isArray(data.resources) ? data.resources.join(", ") : ""
         const requestID = String(data.id)
         this.log?.write({ type: "permission-asked", requestID, action: String(data.action ?? "") })

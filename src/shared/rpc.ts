@@ -30,11 +30,14 @@ export const QwenLive = define({
     start: {
       input: z.object({
         sessionID: z.string(),
+        /** Continuous input requires explicit opt-in from both the server and the window. */
+        handsFree: z.boolean().optional(),
         /** Start a new voice conversation instead of continuing the session's remembered turns. */
         fresh: z.boolean().optional(),
       }),
       output: z.object({
         callID: z.string(),
+        handsFree: z.boolean(),
         model: z.string(),
         voice: z.string(),
         /** 1 for the first call in this coding session (continuing calls keep their turns). */
@@ -60,6 +63,7 @@ export const QwenLive = define({
       input: z.object({}),
       output: z.object({
         signedIn: z.boolean(),
+        handsFree: z.boolean(),
         /** Where the key came from: option, env, file, keychain or hapi. Never the key itself. */
         source: z.string().optional(),
         host: z.string().optional(),
@@ -79,6 +83,11 @@ export const QwenLive = define({
       input: z.object({ callID: z.string(), text: z.string() }),
       output: z.object({ sent: z.boolean() }),
     },
+    /** One short PCM16 frame. Qwen detects the end of a hands-free turn. */
+    appendAudio: {
+      input: z.object({ callID: z.string(), audioBase64: z.string().min(4).max(8_192) }),
+      output: z.object({ sent: z.boolean() }),
+    },
     /**
      * One push-to-talk turn: base64 PCM16 mono 16 kHz captured by the GUI. The
      * server appends it to the realtime session, commits and asks the model to
@@ -91,6 +100,10 @@ export const QwenLive = define({
     },
   },
   events: {
+    /** Drop unplayed audio from the previous response immediately. */
+    interrupt: {
+      schema: z.object({ callID: z.string() }),
+    },
     state: {
       schema: z.object({
         callID: z.string(),

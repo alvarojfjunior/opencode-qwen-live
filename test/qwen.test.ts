@@ -102,13 +102,30 @@ describe("parseQwenEvent", () => {
 
   test("ignores unknown and malformed frames", () => {
     expect(parseQwenEvent("not json")).toBeUndefined()
-    expect(parseQwenEvent(json({ type: "response.created", response: { id: "resp_1" } }))).toBeUndefined()
     expect(parseQwenEvent(json({ type: "rate_limits.updated" }))).toBeUndefined()
     expect(parseQwenEvent(json({ type: "response.audio.delta" }))).toBeUndefined()
+  })
+
+  test("recognizes model responses, interruptions and withdrawn smart turns", () => {
+    expect(parseQwenEvent(json({ type: "response.created", response: { id: "r" } }))).toEqual({ kind: "responseCreated", id: "r" })
+    expect(parseQwenEvent(json({ type: "input_audio_buffer.speech_started" }))).toEqual({ kind: "speechStarted" })
+    expect(parseQwenEvent(json({ type: "input_audio_buffer.speech_stopped", reason: "turn_invalid" }))).toEqual({
+      kind: "speechStopped", invalid: true,
+    })
   })
 })
 
 describe("buildSessionUpdate", () => {
+  test("hands-free calls use semantic turns without permission approval", () => {
+    const update = buildSessionUpdate({ instructions: "", voice: "longanqian", handsFree: true, history: false })
+    const session = update.session as { turn_detection: unknown; tools: typeof VOICE_TOOLS }
+    expect(session.turn_detection).toEqual({ type: "smart_turn_v2" })
+    const tools = session.tools.map((tool) => tool.function.name)
+    expect(tools).toContain("message_coding_agent")
+    expect(tools).not.toContain("process_permission_request")
+    expect(tools).not.toContain("read_coding_session")
+  })
+
   test("locks voice, PCM formats, push-to-talk and the nested tool schema", () => {
     const update = buildSessionUpdate({ instructions: "Seja breve.", voice: "longanqian" })
     expect(update.type).toBe("session.update")

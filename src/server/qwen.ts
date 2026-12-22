@@ -19,6 +19,8 @@
  * - `turn_detection: null` selects push-to-talk: append audio frames, commit,
  *   then `response.create` (the response cannot be created without a user
  *   message).
+ * - In hands-free mode, keep appending short frames during playback. Qwen
+ *   commits speech, starts responses and cancels interrupted ones itself.
  * - Tools use the nested chat shape `{type:"function", function:{…}}`.
  * - `conversation.item.create` with role `system` does not count as a user
  *   message: `response.create` is rejected ("conversation has no messages or
@@ -169,10 +171,13 @@ export const VOICE_TOOLS: FunctionToolDefinition[] = [
 export type QwenEvent =
   | { kind: "ready" }
   | { kind: "started" }
+  | { kind: "speechStarted" }
+  | { kind: "speechStopped"; invalid: boolean }
+  | { kind: "responseCreated"; id?: string }
   | { kind: "transcript"; role: "user" | "assistant"; text: string; final: boolean; replace?: boolean }
   | { kind: "functionCall"; callID: string; name: string; args: Record<string, unknown>; rawArguments: string }
   | { kind: "audio"; dataBase64: string }
-  | { kind: "responseDone"; status: string; cancelled: boolean }
+  | { kind: "responseDone"; status: string; cancelled: boolean; turnDetected?: true }
   | { kind: "closed"; reason?: string }
   | { kind: "error"; message: string; fatal: boolean; code?: string }
 
@@ -204,19 +209,31 @@ function str(value: unknown): string | undefined {
  * so it can be tested against recorded payloads.
  */
 export function parseQwenEvent(payload: string): QwenEvent | undefined {
-  let event: Json | undefined
+  const frame = decode(payload)
+  return frame && parseFrame(frame)
+}
+
+function decode(payload: string): Json | undefined {
   try {
-    event = record(JSON.parse(payload))
+    return record(JSON.parse(payload))
   } catch {
     return undefined
   }
-  if (!event || typeof event.type !== "string") return undefined
+}
+
+function parseFrame(event: Json): QwenEvent | undefined {
   const type = event.type
   switch (type) {
     case "session.created":
       return { kind: "ready" }
     case "session.updated":
       return { kind: "started" }
+    case "input_audio_buffer.speech_started":
+      return { kind: "speechStarted" }
+    case "input_audio_buffer.speech_stopped":
+      return { kind: "speechStopped", invalid: event.reason === "turn_invalid" }
+    case "response.created":
+      return { kind: "responseCreated", id: str(record(event.response)?.id) }
     case "conversation.item.input_audio_transcription.delta": {
       // Partial snapshot: confirmed `text` plus provisional `stash`. Replace, never append.
       const text = `${str(event.text) ?? ""}${str(event.stash) ?? ""}`.trim()
@@ -259,6 +276,9 @@ export function parseQwenEvent(payload: string): QwenEvent | undefined {
     case "response.done": {
       const response = record(event.response)
       const status = str(response?.status) ?? "completed"
+      if (status === "cancelled" && record(response?.status_details)?.reason === "turn_detected") {
+        return { kind: "responseDone", status, cancelled: true, turnDetected: true }
+      }
       return { kind: "responseDone", status, cancelled: status === "cancelled" }
     }
     case "error": {
@@ -280,8 +300,20 @@ export function parseQwenEvent(payload: string): QwenEvent | undefined {
   }
 }
 
+export interface SessionSettings {
+  handsFree?: boolean
+  voicePermissions?: boolean
+  history?: boolean
+}
+
+export function canUseTool(name: string, settings: SessionSettings) {
+  if (name === "process_permission_request") return !settings.handsFree && settings.voicePermissions !== false
+  if (name === "read_coding_session") return settings.history !== false
+  return true
+}
+
 /** The session.update the server part sends once, right after `session.created`. */
-export function buildSessionUpdate(input: { instructions: string; voice: string }): Json {
+export function buildSessionUpdate(input: SessionSettings & { instructions: string; voice: string }): Json {
   return {
     type: "session.update",
     session: {
@@ -291,9 +323,8 @@ export function buildSessionUpdate(input: { instructions: string; voice: string 
       output_audio_format: "pcm",
       instructions: input.instructions,
       temperature: 0.7,
-      // Push-to-talk: the desktop records a whole turn, then the plugin commits and responds.
-      turn_detection: null,
-      tools: VOICE_TOOLS,
+      turn_detection: input.handsFree ? { type: "smart_turn_v2" } : null,
+      tools: VOICE_TOOLS.filter((tool) => canUseTool(tool.function.name, input)),
     },
   }
 }
@@ -313,7 +344,7 @@ export interface QwenHandlers {
   onAudio: (dataBase64: string) => void
 }
 
-export interface ConnectOptions {
+export interface ConnectOptions extends SessionSettings {
   apiKey: string
   host?: string
   model?: string
@@ -335,6 +366,8 @@ export class QwenRealtime {
   private ready = false
   private started = false
   private instructions: string
+  private responseID?: string
+  private acceptingResponse = false
 
   private constructor(
     private readonly apiKey: string,
@@ -343,6 +376,7 @@ export class QwenRealtime {
     readonly voice: string,
     instructions: string,
     private readonly handlers: QwenHandlers,
+    private readonly settings: SessionSettings,
   ) {
     this.instructions = instructions
   }
@@ -355,6 +389,7 @@ export class QwenRealtime {
       options.voice?.trim() || QWEN_VOICE_DEFAULT,
       options.instructions,
       options.handlers,
+      { handsFree: options.handsFree, voicePermissions: options.voicePermissions, history: options.history },
     )
     await client.handshake(options.timeoutMs ?? QWEN_HANDSHAKE_TIMEOUT_MS, options.signal)
     return client
@@ -398,15 +433,17 @@ export class QwenRealtime {
       this.socket = socket
 
       socket.addEventListener("message", (message) => {
-        if (typeof message.data !== "string") return
-        const event = parseQwenEvent(message.data)
+        if (this.closed || typeof message.data !== "string") return
+        const frame = decode(message.data)
+        if (!frame) return
+        const event = parseFrame(frame)
         if (!event) return
         if (!this.started) {
           // Handshake phase: session.created → session.update → session.updated.
           if (event.kind === "ready") {
             if (this.ready) return
             this.ready = true
-            this.send(buildSessionUpdate({ instructions: this.instructions, voice: this.voice }))
+            this.send(buildSessionUpdate({ ...this.settings, instructions: this.instructions, voice: this.voice }))
             return
           }
           if (event.kind === "started") {
@@ -420,6 +457,19 @@ export class QwenRealtime {
         }
         // Runtime phase. session.updated acks (e.g. from instruction updates) are expected and ignored.
         if (event.kind === "ready" || event.kind === "started") return
+        if (this.settings.handsFree) {
+          // A cancelled response can still deliver a tail, including a tool call
+          // or response.done, after the next user turn has started.
+          if (event.kind === "speechStarted") this.acceptingResponse = false
+          if (event.kind === "responseCreated") {
+            this.acceptingResponse = true
+            this.responseID = event.id
+          } else if (String(frame.type).startsWith("response.")) {
+            const id = str(frame.response_id) ?? str(record(frame.response)?.id)
+            if (!this.acceptingResponse || (id && this.responseID && id !== this.responseID)) return
+            if (event.kind === "responseDone") this.acceptingResponse = false
+          }
+        }
         if (event.kind === "audio") {
           this.handlers.onAudio(event.dataBase64)
           return

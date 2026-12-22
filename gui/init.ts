@@ -1,5 +1,7 @@
 import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
+import { labels } from "./labels"
+import { AUDIO_HELPER, MicStream } from "./stream"
 
 declare function btoa(data: string): string
 declare function atob(data: string): string
@@ -11,7 +13,9 @@ declare function atob(data: string): string
  * command and side panel). The realtime session lives in the server part and
  * is reached only through the `qwenlive` RPC; the API key never reaches here.
  *
- * Audio flow (push-to-talk, v1):
+ * Hands-free: a supervised local audio helper streams PCM to appendAudio and
+ * plays deltas immediately. An interrupt clears its unplayed audio.
+ * Audio flow (push-to-talk):
  *   Falar → Audio.StartCaptureAsync (PCM16 mono 16 kHz)
  *         → StopAsync → rpc pushTurn
  *         ← rpc events: transcript (partial snapshots for the user, deltas for
@@ -25,6 +29,7 @@ declare function atob(data: string): string
 
 type Phase = "idle" | "connecting" | "live" | "recording" | "thinking" | "playing" | "error"
 type Role = "user" | "assistant"
+type AudioMode = "manual" | "headphones" | "speakers"
 
 interface Line {
   role: Role
@@ -41,6 +46,7 @@ interface TaskView {
 
 interface StartResult {
   callID: string
+  handsFree: boolean
   model: string
   voice: string
   call: number
@@ -62,40 +68,6 @@ const SAMPLE_RATE_INPUT = 16_000
 const SAMPLE_RATE_OUTPUT = 24_000
 /** Below ~0.1 s of audio there is nothing useful to send. */
 const MIN_TURN_BYTES = 3_200
-
-const PHASE_STATUS: Partial<Record<Phase, string>> = {
-  idle: "",
-  connecting: "Conectando à Qwen…",
-  live: "Chamada ativa — toque em Falar e fale.",
-  recording: "Ouvindo… fale agora e toque em Parar e enviar.",
-  thinking: "Pensando…",
-  playing: "A Qwen está falando…",
-}
-
-const ACTIVITY_LABELS: Record<string, string> = {
-  greeting: "Saudando…",
-  thinking: "Pensando…",
-  speaking: "Falando…",
-}
-
-function phaseTitle(phase: Phase, voiceBusy: boolean): string {
-  switch (phase) {
-    case "connecting":
-      return "conectando…"
-    case "live":
-      return voiceBusy ? "ocupada…" : "ativa"
-    case "recording":
-      return "ouvindo…"
-    case "thinking":
-      return "pensando…"
-    case "playing":
-      return "falando…"
-    case "error":
-      return "erro"
-    default:
-      return "ociosa"
-  }
-}
 
 /** Lets the host watchdog reset: the Rune runtime stops any synchronous script turn over 250 ms. */
 function yieldToHost(): Promise<void> {
@@ -179,6 +151,12 @@ async function replyToWav(chunks: readonly string[], sampleRate: number): Promis
 }
 
 export default plugin.defineWindow((ctx) => {
+  const App = ctx.GetService("App")
+  const t = labels(ctx.options.locale === "ru")
+  const offerStream = ctx.options.handsFree === true
+  const activityLabels: Record<string, string> = {
+    greeting: t.greeting, thinking: t.thinking, speaking: t.playing, listening: t.listening,
+  }
   const Audio = ctx.GetService("Audio")
   const Server = ctx.GetService("Server")
   const Sessions = ctx.GetService("Sessions")
@@ -194,7 +172,9 @@ export default plugin.defineWindow((ctx) => {
   let statusText = ""
   let callID: string | undefined
   let callSessionID: string | undefined
+  let callScope: ServerRequestOptions | undefined
   let connecting = false
+  let attempt = 0
   let model = ""
   let voice = ""
   let lines: Line[] = []
@@ -204,6 +184,13 @@ export default plugin.defineWindow((ctx) => {
   // microphone
   let capture: AudioCaptureHandle | undefined
   let level = 0
+  let mode: AudioMode = "manual"
+  let device: ProcessHandle | undefined
+  let input: MicStream | undefined
+  let watchdog: ReturnType<typeof setInterval> | undefined
+  let remaining = 0
+  let suppressAudio = false
+  let micReady = false
 
   // voice-layer round state (a response is being generated or its tools are running)
   let voiceBusy = false
@@ -245,7 +232,8 @@ export default plugin.defineWindow((ctx) => {
 
   function setPhase(next: Phase, status?: string) {
     phase = next
-    statusText = status ?? PHASE_STATUS[next] ?? ""
+    statusText = status ?? (next === "live" ? (mode === "manual" ? t.ready : t.listening)
+      : next === "error" || next === "idle" ? "" : t[next])
   }
 
   // ---- RPC --------------------------------------------------------------------------------
@@ -253,8 +241,15 @@ export default plugin.defineWindow((ctx) => {
     rpcType?: string
   }
 
-  async function rpc<T>(method: string, input: Record<string, unknown>): Promise<T> {
-    const res = await Server.RpcAsync("qwenlive", method, input)
+  // Project plugins register RPCs per location. Keep using the original
+  // directory and server even when a tab switch triggers cleanup.
+  function scopeFor(session: Session): ServerRequestOptions {
+    return { server: session.serverId, directory: session.directory }
+  }
+
+  async function rpc<T>(method: string, input: Record<string, unknown>, scope = callScope): Promise<T> {
+    if (!scope?.directory) throw new Error(t.noSession)
+    const res = await Server.RpcAsync("qwenlive", method, input, scope)
     const body: unknown = res.json
     if (res.ok) {
       if (body && typeof body === "object" && Object.prototype.hasOwnProperty.call(body, "output")) {
@@ -271,14 +266,17 @@ export default plugin.defineWindow((ctx) => {
           : typeof res.error === "string" && res.error
             ? res.error
             : `Voice request failed (${res.status || "network error"})`
-    const failure = new Error(message) as RpcError
+    const failure = new Error(record.type === "rpc.unavailable" ? t.unavailable : message) as RpcError
     if (typeof record.type === "string") failure.rpcType = record.type
     throw failure
   }
 
   async function refreshKeyStatus() {
+    const session = Sessions.Routed()
+    if (!session?.directory) return
     try {
-      const status = await rpc<StatusResult>("status", {})
+      const status = await rpc<StatusResult>("status", {}, scopeFor(session))
+      if (disposed || Sessions.Routed()?.id !== session.id) return
       keyChecked = true
       keyReady = Boolean(status.signedIn)
       keySource = typeof status.source === "string" ? status.source : undefined
@@ -303,7 +301,7 @@ export default plugin.defineWindow((ctx) => {
         .then((res) => {
           if (callID === id && res && res.active === false) {
             resetCall()
-            setPhase("idle", "Chamada encerrada.")
+            setPhase("idle", t.closed)
             notify()
           }
         })
@@ -337,8 +335,14 @@ export default plugin.defineWindow((ctx) => {
 
   /** Clears every piece of per-call state; the caller sets the next phase and status. */
   function resetCall() {
+    attempt++
+    if (ctx.options.history === false || (mode !== "manual" && ctx.options.history !== true)) {
+      lines = []
+      tasks = []
+    }
     callID = undefined
     callSessionID = undefined
+    callScope = undefined
     connecting = false
     pendingEvents = []
     voiceBusy = false
@@ -346,8 +350,86 @@ export default plugin.defineWindow((ctx) => {
     mainBusy = false
     mainLabel = undefined
     stopHeartbeat()
+    if (watchdog !== undefined) clearInterval(watchdog)
+    watchdog = undefined
+    input?.close()
+    input = undefined
+    const child = device
+    device = undefined
+    mode = "manual"
+    micReady = false
+    suppressAudio = false
+    child?.Kill()
     cancelCapture()
     stopPlayback()
+  }
+
+  // ---- continuous audio ---------------------------------------------------------------
+  function streamFailed() {
+    if (!callID || mode === "manual") return
+    void stopCall()
+    setPhase("error", t.streamError)
+    notify()
+    Toast.Error(t.title, t.streamError)
+  }
+
+  function openDevice(id: string) {
+    const child = ctx.GetService("Process").Spawn({
+      program: App.Platform === "windows" ? "python.exe" : "python3",
+      args: ["-I", "-B", "-u", "-c", AUDIO_HELPER, mode],
+      env: { ALIYUN_TOKEN_PLAN_KEY: "", DASHSCOPE_API_KEY: "", QWEN_API_KEY: "" },
+      keepStdin: true,
+      timeout: 120,
+    })
+    device = child
+    const deadline = Date.now() + 120_000
+    remaining = 120
+    let lastFrame = Date.now()
+    const frames = new MicStream(
+      async (audioBase64) => {
+        if (device !== child || callID !== id || !Server.IsLocal()) return false
+        const result = await rpc<{ sent: boolean }>("appendAudio", { callID: id, audioBase64 })
+        return result.sent
+      },
+      (active) => {
+        lastFrame = Date.now()
+        if (!micReady || playing !== active) {
+          micReady = true
+          playing = active
+          setPhase(active ? "playing" : voiceBusy ? "thinking" : "live")
+          notify()
+        }
+      },
+      streamFailed,
+    )
+    input = frames
+    child.Output.Connect((stream, data) => {
+      if (device === child && stream === "stdout") frames.receive(data)
+    })
+    child.Exited.Connect((exit) => {
+      if (child !== device) return
+      if (exit.timedOut) void stopCall()
+      else streamFailed()
+    })
+    watchdog = setInterval(() => {
+      const now = Date.now()
+      if (device !== child) return
+      if (now >= deadline || Layout.PanelState("voice") === "closed") return void stopCall()
+      if (now - lastFrame > 5000) return streamFailed()
+      const seconds = Math.ceil((deadline - now) / 1000)
+      if (remaining !== seconds) {
+        remaining = seconds
+        notify()
+      }
+    }, 500)
+  }
+
+  function writeAudio(value: string) {
+    try {
+      if (!device?.Write(`${value}\n`)) streamFailed()
+    } catch {
+      streamFailed()
+    }
   }
 
   // ---- playback ---------------------------------------------------------------------------
@@ -356,16 +438,14 @@ export default plugin.defineWindow((ctx) => {
     const next = playbackQueue.shift()
     if (!next) {
       if (phase === "playing") {
-        phase = voiceBusy ? "thinking" : "live"
-        statusText = voiceBusy ? "Pensando…" : "Chamada ativa — toque em Falar e fale."
+        setPhase(voiceBusy ? "thinking" : "live")
         notify()
       }
       return
     }
     const generation = playbackGeneration
     playing = true
-    phase = "playing"
-    statusText = "A Qwen está falando…"
+    setPhase("playing")
     notify()
     try {
       const wav = await replyToWav(next, SAMPLE_RATE_OUTPUT)
@@ -381,8 +461,7 @@ export default plugin.defineWindow((ctx) => {
       return
     }
     if (phase === "playing") {
-      phase = voiceBusy ? "thinking" : "live"
-      statusText = voiceBusy ? "Pensando…" : "Chamada ativa — toque em Falar e fale."
+      setPhase(voiceBusy ? "thinking" : "live")
       notify()
     }
   }
@@ -415,6 +494,11 @@ export default plugin.defineWindow((ctx) => {
   }
 
   function onAudioEvent(data: Record<string, unknown>) {
+    if (mode !== "manual") {
+      if (data.final === true) suppressAudio = false
+      else if (!suppressAudio && typeof data.dataBase64 === "string" && data.dataBase64) writeAudio(data.dataBase64)
+      return
+    }
     if (data.final === true) {
       const chunks = audioChunks
       audioChunks = []
@@ -435,14 +519,18 @@ export default plugin.defineWindow((ctx) => {
     }
     voiceBusy = Boolean(data.busy)
     activityLabel = typeof data.label === "string" ? data.label : undefined
+    if (mode !== "manual") {
+      if (!playing) setPhase(voiceBusy ? "thinking" : "live", voiceBusy ? activityLabels[activityLabel ?? "thinking"] : undefined)
+      notify()
+      return
+    }
     if (data.busy) {
       if (activityLabel && (phase === "live" || phase === "playing")) {
-        statusText = ACTIVITY_LABELS[activityLabel] ?? activityLabel
+        statusText = activityLabels[activityLabel] ?? activityLabel
       }
-      if (phase === "thinking") statusText = ACTIVITY_LABELS[activityLabel ?? "thinking"] ?? "Pensando…"
+      if (phase === "thinking") statusText = activityLabels[activityLabel ?? "thinking"] ?? t.thinking
     } else if (phase === "thinking") {
-      phase = playing || playbackQueue.length > 0 ? "playing" : "live"
-      statusText = phase === "playing" ? "A Qwen está falando…" : "Chamada ativa — toque em Falar e fale."
+      setPhase(playing || playbackQueue.length > 0 ? "playing" : "live")
     }
     notify()
   }
@@ -474,21 +562,28 @@ export default plugin.defineWindow((ctx) => {
     }
     if (state === "closed") {
       resetCall()
-      setPhase("idle", message ? `Chamada encerrada (${message}).` : "Chamada encerrada.")
+      setPhase("idle", t.closed)
       notify()
       return
     }
     if (state === "error") {
-      const text = message || "Falha na chamada de voz."
+      const text = message || t.failed
       resetCall()
       setPhase("error", text)
       notify()
-      Toast.Error("Voz Qwen", text)
+      Toast.Error(t.title, text)
     }
   }
 
   function applyEvent(type: string, data: Record<string, unknown>) {
     if (type.endsWith(".state")) onStateEvent(data)
+    else if (type.endsWith(".interrupt")) {
+      if (device) writeAudio("-")
+      else stopPlayback()
+      suppressAudio = false
+      const last = lines[lines.length - 1]
+      if (last?.role === "assistant") last.final = true
+    }
     else if (type.endsWith(".transcript")) {
       const role = data.role === "assistant" ? "assistant" : "user"
       onTranscript(role, typeof data.text === "string" ? data.text : "", data.final === true, data.replace === true)
@@ -523,8 +618,23 @@ export default plugin.defineWindow((ctx) => {
   })
 
   // ---- actions ----------------------------------------------------------------------------
-  async function startCall(sessionID: string) {
+  async function startCall(sessionID: string, selected: AudioMode = "manual") {
     if (disposed || connecting || callID) return
+    const session = Sessions.Routed()
+    if (!session?.directory || session.id !== sessionID) {
+      Toast.Error(t.title, t.noSession)
+      return
+    }
+    const scope = scopeFor(session)
+    const handsFree = selected !== "manual"
+    if (handsFree && (!offerStream || !Server.IsLocal())) {
+      Toast.Error(t.title, t.localOnly)
+      return
+    }
+    const token = ++attempt
+    mode = selected
+    callSessionID = sessionID
+    callScope = scope
     connecting = true
     pendingEvents = []
     lines = []
@@ -538,20 +648,23 @@ export default plugin.defineWindow((ctx) => {
     notify()
 
     try {
-      const result = await rpc<StartResult>("start", { sessionID })
-      if (disposed || !connecting) {
+      const result = await rpc<StartResult>("start", { sessionID, handsFree })
+      if (disposed || token !== attempt || !connecting) {
         // The window went away while the session was being set up: do not leave an orphan call.
-        void rpc("stop", { callID: result.callID }).catch(() => undefined)
+        void rpc("stop", { callID: result.callID }, scope).catch(() => undefined)
         return
       }
       connecting = false
       callID = result.callID
-      callSessionID = sessionID
+      if (handsFree && (result.handsFree !== true || Sessions.Routed()?.id !== sessionID || !Server.IsLocal())) {
+        return streamFailed()
+      }
       model = result.model
       voice = result.voice
       lines = (result.previous ?? []).map((line) => ({ role: line.role, text: line.text, final: true }))
-      setPhase("live")
+      setPhase("live", handsFree ? t.connecting : undefined)
       keyReady = true
+      if (handsFree) openDevice(result.callID)
       startHeartbeat()
       // Replay events that arrived before the RPC returned (greeting state, activity, early audio).
       const queued = pendingEvents.splice(0)
@@ -563,10 +676,12 @@ export default plugin.defineWindow((ctx) => {
       }
       notify()
     } catch (error) {
+      if (token !== attempt || disposed) return
+      if (callID && handsFree) return streamFailed()
       connecting = false
       pendingEvents = []
       const failure = error as RpcError
-      const text = failure.message || "Não foi possível iniciar a chamada."
+      const text = failure.message || t.failed
       if (failure.rpcType === "not_configured") {
         keyReady = false
         keyChecked = true
@@ -574,26 +689,32 @@ export default plugin.defineWindow((ctx) => {
       resetCall()
       setPhase("error", text)
       notify()
-      Toast.Error("Voz Qwen", text)
+      Toast.Error(t.title, text)
     }
   }
 
   async function stopCall() {
     const id = callID
+    const scope = callScope
     resetCall()
-    setPhase("idle", "Chamada encerrada.")
-    notify()
-    if (id) await rpc("stop", { callID: id }).catch(() => undefined)
+    if (!disposed) {
+      setPhase("idle", t.closed)
+      notify()
+    }
+    if (id) await rpc("stop", { callID: id }, scope).catch(() => undefined)
   }
 
   async function toggleCall(sessionID: string) {
     if (callID && callSessionID === sessionID) return stopCall()
     if (callID || connecting) await stopCall()
+    // Opening the picker must never enable a continuous microphone.
+    if (offerStream) return
     return startCall(sessionID)
   }
 
   async function toggleTalk() {
-    if (!callID) return
+    if (!callID || mode !== "manual") return
+    const id = callID
     if (capture) return finishTurn()
     if (phase === "connecting" || phase === "thinking" || voiceBusy) return
     stopPlayback()
@@ -605,13 +726,13 @@ export default plugin.defineWindow((ctx) => {
         channels: 1,
         maxSeconds: 180,
       })
-      if (!handle) {
-        setPhase("error", "Microfone indisponível neste dispositivo.")
-        notify()
+      if (id !== callID || capture) {
+        handle?.Cancel()
         return
       }
-      if (!callID) {
-        handle.Cancel()
+      if (!handle) {
+        setPhase("live", t.mic)
+        notify()
         return
       }
       capture = handle
@@ -623,8 +744,9 @@ export default plugin.defineWindow((ctx) => {
       setPhase("recording")
       notify()
     } catch (error) {
+      if (id !== callID) return
       const message = error instanceof Error ? error.message : String(error)
-      setPhase("live", `Não foi possível acessar o microfone (${message}).`)
+      setPhase("live", `${t.mic} (${message})`)
       notify()
     }
   }
@@ -637,7 +759,7 @@ export default plugin.defineWindow((ctx) => {
     const id = callID
     phase = "thinking"
     voiceBusy = true
-    statusText = "Enviando áudio…"
+    statusText = t.sending
     notify()
     try {
       const bytes = await handle.StopAsync()
@@ -645,7 +767,7 @@ export default plugin.defineWindow((ctx) => {
       if (!bytes || bytes.length < MIN_TURN_BYTES) {
         phase = "live"
         voiceBusy = false
-        statusText = "Não ouvi nada. Toque em Falar e fale de novo."
+        statusText = t.empty
         notify()
         return
       }
@@ -656,11 +778,11 @@ export default plugin.defineWindow((ctx) => {
       if (!res?.sent) {
         phase = "live"
         voiceBusy = false
-        statusText = "Aguarde a resposta atual terminar e tente de novo."
+        statusText = t.busy
         notify()
         return
       }
-      statusText = "Pensando…"
+      statusText = t.thinking
       notify()
     } catch (error) {
       if (callID !== id) return
@@ -672,12 +794,28 @@ export default plugin.defineWindow((ctx) => {
   }
 
   function stopSpeaking() {
+    if (device) {
+      suppressAudio = voiceBusy
+      writeAudio("-")
+      return
+    }
     stopPlayback()
     if (!callID) return
-    phase = voiceBusy ? "thinking" : "live"
-    statusText = phase === "thinking" ? "Pensando…" : "Chamada ativa — toque em Falar e fale."
+    setPhase(voiceBusy ? "thinking" : "live")
     notify()
   }
+
+  Sessions.RoutedChanged.Connect((session) => {
+    if (mode !== "manual" && callSessionID !== session?.id) void stopCall()
+    keyChecked = false
+    if (session) void refreshKeyStatus()
+  })
+  App.VisibilityChanged.Connect((visible) => {
+    if (!visible && mode !== "manual") void stopCall()
+  })
+  Server.Connected.Connect((connected) => {
+    if (!connected && mode !== "manual") void stopCall()
+  })
 
   // ---- contributions ----------------------------------------------------------------------
   ctx.AddComposerPill({
@@ -686,12 +824,12 @@ export default plugin.defineWindow((ctx) => {
       const mine = callID !== undefined && callSessionID === props.sessionId
       if (!mine) {
         return {
-          label: "🎙 Voz Qwen",
-          title: "Chamada de voz com a Qwen (toque para iniciar)",
+          label: `🎙 ${t.title}`,
+          title: offerStream ? t.choose : t.open,
         }
       }
-      const label = `🎙 Voz: ${phaseTitle(phase, voiceBusy)}`
-      return { label, title: "Chamada de voz ativa — toque para abrir o painel" }
+      const label = `🎙 Qwen: ${t.phase[phase]}`
+      return { label, title: t.active }
     },
     run(props) {
       Layout.OpenPanel("voice")
@@ -702,9 +840,9 @@ export default plugin.defineWindow((ctx) => {
 
   ctx.AddCommand({
     id: "call",
-    title: "Voz: iniciar ou encerrar chamada com a Qwen",
-    description: "Abre uma chamada de voz em tempo real com o modelo Qwen na sessão atual",
-    keywords: "voice voz chamada qwen falar microfone audio call",
+    title: t.command,
+    description: t.description,
+    keywords: "voice voz chamada qwen falar microfone audio call голос разговор микрофон",
     slash: { name: "voice" },
     requiresSession: true,
     run: async () => {
@@ -718,8 +856,11 @@ export default plugin.defineWindow((ctx) => {
 
   ctx.AddPanel({
     id: "voice",
-    title: "Voz (Qwen)",
-    description: "Converse por voz com a sua sessão do OpenCode",
+    title: t.panel,
+    description: t.description,
+    onClose: (props) => {
+      if (mode !== "manual" && callSessionID === props.sessionId) void stopCall()
+    },
     render: (view, props) => {
       const version = `${props.sessionId}:${changed.Version()}`
       return view.Memo("voice-panel", version, () => {
@@ -729,14 +870,14 @@ export default plugin.defineWindow((ctx) => {
 
         children.push(
           ui.row({ key: "header", w: "full", align: "center", gap: 8 }, [
-            ui.text(`🎙 ${live ? `Chamada ativa · ${phaseTitle(phase, voiceBusy)}` : phase === "connecting" ? "Conectando…" : "Voz Qwen"}`, {
+            ui.text(`🎙 ${live ? `${t.active} · ${t.phase[phase]}` : connecting ? t.connecting : t.title}`, {
               weight: "semibold",
               grow: 1,
             }),
-            live
+            live || connecting
               ? ui.button({
                   key: "end",
-                  text: "Encerrar",
+                  text: t.end,
                   variant: "danger",
                   size: "small",
                   onPress: view.Handler(() => {
@@ -748,7 +889,7 @@ export default plugin.defineWindow((ctx) => {
         )
 
         children.push(
-          ui.text(statusText || (live ? "Toque em Falar e fale." : "Inicie a chamada e fale com a sua sessão."), {
+          ui.text(statusText || (live ? t.ready : offerStream ? t.choose : t.instructions), {
             key: "status",
             size: 12,
             color: phase === "error" ? ("status-danger" as const) : ("text-weak" as const),
@@ -758,14 +899,14 @@ export default plugin.defineWindow((ctx) => {
         if (keyChecked && !keyReady && !live) {
           children.push(
             ui.col({ key: "key-warning", w: "full", gap: 4, pad: 8, fill: "surface-1" }, [
-              ui.text("Nenhuma chave da Alibaba configurada.", { weight: "semibold", size: 12 }),
+              ui.text(t.noKey, { weight: "semibold", size: 12 }),
               ui.text(
-                "Salve a sua API key do Token Plan / DashScope em ~/.config/opencode/qwen-live.key (chmod 600), defina DASHSCOPE_API_KEY no serviço do OpenCode ou guarde-a no Keychain como opencode-qwen-live. Toque em Tentar novamente depois.",
+                ctx.options.tokenPlanOnly ? t.planKey : t.key,
                 { size: 12, color: "text-weak" },
               ),
               ui.button({
                 key: "retry-key",
-                text: "Tentar novamente",
+                text: t.retry,
                 size: "small",
                 onPress: view.Handler(() => {
                   void refreshKeyStatus()
@@ -777,22 +918,38 @@ export default plugin.defineWindow((ctx) => {
 
         const controls: UiNode[] = []
         if (!live) {
+          if (offerStream) {
+            children.push(
+              ui.text(t.notice, { key: "notice", size: 12 }),
+              ui.text(t.modes, { key: "modes", size: 12, color: "text-weak" }),
+              ui.text(t.permission, { key: "permission", size: 12, color: "text-weak" }),
+            )
+            for (const selected of ["headphones", "speakers"] as const) {
+              controls.push(ui.button({
+                key: selected,
+                text: t[selected],
+                variant: selected === "headphones" ? "primary" : "neutral",
+                disabled: connecting || disposed,
+                onPress: view.Handler(() => { void startCall(props.sessionId, selected) }),
+              }))
+            }
+          }
           controls.push(
             ui.button({
               key: "start",
-              text: "Iniciar chamada",
-              variant: "primary",
+              text: offerStream ? t.manual : t.start,
+              variant: offerStream ? "neutral" : "primary",
               disabled: connecting || disposed,
               onPress: view.Handler(() => {
                 void startCall(props.sessionId)
               }),
             }),
           )
-        } else {
+        } else if (mode === "manual") {
           controls.push(
             ui.button({
               key: "talk",
-              text: phase === "recording" ? "Parar e enviar" : "🎙 Falar",
+              text: phase === "recording" ? t.submit : t.talk,
               variant: phase === "recording" ? "primary" : "neutral",
               disabled: phase === "recording" ? false : !canTalk,
               onPress: view.Handler(() => {
@@ -800,17 +957,20 @@ export default plugin.defineWindow((ctx) => {
               }),
             }),
           )
-          if (phase === "playing") {
-            controls.push(
-              ui.button({
-                key: "stop-audio",
-                text: "Parar áudio",
-                onPress: view.Handler(() => {
-                  stopSpeaking()
-                }),
+        } else {
+          const mic = !micReady ? t.connecting : mode === "speakers" && playing ? t.micMuted : t.micOn
+          children.push(ui.text(`${mic} · ${t[mode]} · ${remaining} s`, { key: "mic", size: 12, weight: "semibold" }))
+        }
+        if (live && phase === "playing") {
+          controls.push(
+            ui.button({
+              key: "stop-audio",
+              text: t.silence,
+              onPress: view.Handler(() => {
+                stopSpeaking()
               }),
-            )
-          }
+            }),
+          )
         }
         if (controls.length > 0) children.push(ui.row({ key: "controls", w: "full", gap: 8, wrap: true }, controls))
 
@@ -825,10 +985,10 @@ export default plugin.defineWindow((ctx) => {
           info.push(
             ui.text(
               mainBusy
-                ? `Sessão: trabalhando${mainLabel ? ` — ${mainLabel}` : ""}`
+                ? `${t.working}${mainLabel ? ` — ${t.activity(mainLabel)}` : ""}`
                 : lastTask
-                  ? `Última tarefa: ${lastTask.status} — ${lastTask.text.slice(0, 80)}`
-                  : "Sessão: ociosa",
+                  ? `${t.last}: ${t.activity(lastTask.status)} — ${lastTask.text.slice(0, 80)}`
+                  : t.idle,
               { key: "session-state", size: 11, color: "text-weak" },
             ),
           )
@@ -840,7 +1000,7 @@ export default plugin.defineWindow((ctx) => {
             { key: "transcript", w: "full", grow: 1, gap: 6, scrollY: true, stickBottom: true, py: 4 },
             lines.length > 0
               ? lines.slice(-60).map((line, index) =>
-                  ui.text(`${line.role === "user" ? "Você" : "Qwen"}: ${line.text}`, {
+                  ui.text(`${line.role === "user" ? t.user : "Qwen"}: ${line.text}`, {
                     key: `line-${index}-${line.role}`,
                     size: 12,
                     selectable: true,
@@ -848,7 +1008,7 @@ export default plugin.defineWindow((ctx) => {
                   }),
                 )
               : [
-                  ui.text(live ? "Diga algo para começar." : "A transcrição da chamada aparece aqui.", {
+                  ui.text(live ? t.speak : t.transcript, {
                     key: "empty",
                     size: 12,
                     color: "text-weak",
@@ -859,7 +1019,7 @@ export default plugin.defineWindow((ctx) => {
 
         if (live && !voiceBusy && phase === "live") {
           children.push(
-            ui.text("Toque em Falar, fale e toque de novo para enviar. Você pode aprovar permissões e pedir para encerrar por voz.", {
+            ui.text(mode === "manual" ? t.hint : t.permission, {
               key: "hint",
               size: 11,
               color: "text-weak",
@@ -879,15 +1039,9 @@ export default plugin.defineWindow((ctx) => {
       clearTimeout(notifyTimer)
       notifyTimer = undefined
     }
-    const id = callID
-    callID = undefined
-    connecting = false
-    stopHeartbeat()
-    cancelCapture()
-    stopPlayback()
-    if (id) void rpc("stop", { callID: id }).catch(() => undefined)
+    void stopCall()
   })
 
-  // Ask the server once whether a key is configured (panel hint only).
+  // Check the current project's key configuration (panel hint only).
   void refreshKeyStatus()
 })

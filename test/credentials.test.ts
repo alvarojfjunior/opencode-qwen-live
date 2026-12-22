@@ -13,6 +13,15 @@ function tempFile(name: string, content: string): { file: string; cleanup: () =>
 }
 
 describe("credentials", () => {
+  test("Token Plan mode is exclusive, even when another account is configured", () => {
+    const options = { tokenPlanOnly: true, apiKey: "other" }
+    const env = { DASHSCOPE_API_KEY: "paid", QWEN_API_KEY: "other" }
+    expect(resolveCredential(options, env)).toBeUndefined()
+    expect(resolveCredential(options, { ...env, ALIYUN_TOKEN_PLAN_KEY: " plan " })).toEqual({
+      apiKey: "plan", source: "env", detail: "ALIYUN_TOKEN_PLAN_KEY",
+    })
+  })
+
   test("plugin option wins over env and file", () => {
     const key = tempFile("key", "sk-from-file\n")
     try {
@@ -75,7 +84,7 @@ describe("credentials", () => {
   })
 
   test("default key file lives under the OpenCode config directory", () => {
-    expect(defaultKeyFile({}, "/home/u")).toBe("/home/u/.config/opencode/qwen-live.key")
-    expect(defaultKeyFile({ XDG_CONFIG_HOME: "/x/cfg" }, "/home/u")).toBe("/x/cfg/opencode/qwen-live.key")
+    expect(defaultKeyFile({}, "/home/u")).toBe(path.normalize("/home/u/.config/opencode/qwen-live.key"))
+    expect(defaultKeyFile({ XDG_CONFIG_HOME: "/x/cfg" }, "/home/u")).toBe(path.normalize("/x/cfg/opencode/qwen-live.key"))
   })
 })

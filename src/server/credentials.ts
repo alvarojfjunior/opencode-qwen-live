@@ -4,7 +4,7 @@
  * The key never leaves the OpenCode server process: the desktop GUI talks to
  * the realtime session only through the plugin RPC.
  *
- * Lookup order (first non-empty wins):
+ * With tokenPlanOnly, use only ALIYUN_TOKEN_PLAN_KEY. Otherwise, first non-empty wins:
  *   1. plugin option `apiKey`
  *   2. environment `DASHSCOPE_API_KEY`, then `QWEN_API_KEY`
  *   3. key file — option `apiKeyFile`, else `~/.config/opencode/qwen-live.key`
@@ -26,6 +26,8 @@ export interface ResolvedCredential {
 }
 
 export interface CredentialOptions {
+  /** Pin the account; never fall back to a separate DashScope API key. */
+  tokenPlanOnly?: boolean
   /** Key passed inline in the plugin options. Prefer env or key file. */
   apiKey?: string
   /** File holding the key (single line). Relative paths resolve against $HOME. */
@@ -111,6 +113,10 @@ export function resolveCredential(
   options: CredentialOptions = {},
   env: Record<string, string | undefined> = process.env,
 ): ResolvedCredential | undefined {
+  if (options.tokenPlanOnly) {
+    const apiKey = clean(env.ALIYUN_TOKEN_PLAN_KEY)
+    return apiKey ? { apiKey, source: "env", detail: "ALIYUN_TOKEN_PLAN_KEY" } : undefined
+  }
   const fromOption = clean(options.apiKey)
   if (fromOption) return { apiKey: fromOption, source: "option", detail: "plugin options.apiKey" }
 
