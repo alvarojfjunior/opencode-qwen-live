@@ -1,0 +1,7 @@
+id = "qwen-live"
+name = "Qwen Voice"
+version = "0.2.0"
+contract = "1.22"
+entry = "init.ts"
+description = "Converse por voz com a sessão do OpenCode (Qwen Realtime / Token Plan)"
+capabilities = ["microphone", "server-rpc"]

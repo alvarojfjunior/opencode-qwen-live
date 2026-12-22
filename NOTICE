@@ -1,0 +1,30 @@
+opencode-qwen-live
+Copyright (c) 2026 Alvaro Ferreira
+
+This project is a fork/port of opencode-gpt-live
+(https://github.com/malhashemi/opencode-gpt-live), Copyright (c) 2026
+M. Adel Alhashemi, licensed under the MIT License (see LICENSE).
+
+Reused from opencode-gpt-live, with modifications:
+  - src/server/bridge.ts  — session bridge: task bookkeeping, attention to
+                            inbox events, spoken outcomes and permission flow
+  - src/server/context.ts — conversation history rendering and speakable text
+  - src/server/prompt.ts  — Markdown section prompt loader
+  - src/server/log.ts     — per-call JSONL logger
+
+Replaced or added by this project:
+  - src/server/qwen.ts        — Qwen-Audio-Realtime WebSocket client
+  - src/server/credentials.ts — Alibaba API key resolution
+  - src/server/index.ts       — OpenCode server plugin, RPC and tool dispatch
+  - src/server/prompts/qwen/  — voice-agent prompt for the Qwen tool set
+  - gui/                      — OpenCode Desktop GUI part (microphone, playback,
+                                composer pill, side panel, `/voice` command)
+  - src/shared/rpc.ts         — RPC contract between the GUI and server parts
+
+The upstream native Rust audio helper, WebRTC transport, TUI part and ChatGPT
+authentication are not part of this project. No upstream prebuilt binaries are
+distributed here.
+
+Qwen, Qwen-Audio and Alibaba Cloud are trademarks of their respective owners.
+OpenCode is a trademark of its respective owner. This project is not affiliated
+with or endorsed by Alibaba Cloud, the Qwen team, or the OpenCode project.

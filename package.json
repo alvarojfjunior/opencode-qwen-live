@@ -1,0 +1,57 @@
+{
+  "name": "opencode-qwen-live",
+  "version": "0.2.0",
+  "description": "Talk to your OpenCode session out loud: real-time Qwen voice calls (Alibaba Cloud Token Plan / DashScope) inside OpenCode Desktop.",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "qwen",
+    "qwen-audio",
+    "alibaba",
+    "dashscope",
+    "realtime",
+    "voice",
+    "voice-assistant",
+    "speech"
+  ],
+  "license": "MIT",
+  "author": "Alvaro Ferreira",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alvarojfjunior/opencode-qwen-live.git"
+  },
+  "homepage": "https://github.com/alvarojfjunior/opencode-qwen-live#readme",
+  "bugs": {
+    "url": "https://github.com/alvarojfjunior/opencode-qwen-live/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/server/index.ts",
+    "./server": "./src/server/index.ts",
+    "./gui-experimental": "./gui/plugin.toml",
+    "./rpc": "./src/shared/rpc.ts"
+  },
+  "files": [
+    "src",
+    "gui",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit && tsc -p gui/tsconfig.json --noEmit",
+    "test": "bun test",
+    "check": "bun run typecheck && bun test"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.0.20",
+    "zod": "4.1.8"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.9.0"
+  },
+  "engines": {
+    "opencode": ">=2.0.20"
+  }
+}
