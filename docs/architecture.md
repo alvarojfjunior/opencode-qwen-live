@@ -23,7 +23,13 @@ server environment variable or key file, since inline options are shared with th
 
 ## RPC
 
-Id: `qwenlive`. All methods use the standard OpenCode RPC envelope
+Id: `qwenlive`. The window passes `{ server: session.serverId, directory:
+session.directory }` as the fourth argument to `Server.RpcAsync` and retains
+that scope for the whole call, including cleanup after navigation. With a
+project-local installation, an unscoped request can return `rpc.unavailable`.
+For direct HTTP requests, append `?location[directory]=<encoded-directory>`.
+
+All methods use the standard OpenCode RPC envelope
 (`POST /api/rpc/qwenlive/<method>` with `{ "input": … }`, response
 `{ "output": … }`). The desktop `Server.RpcAsync()` returns a `ServerResponse`
 whose `.json` is that envelope — the GUI unwraps the `output` property (a

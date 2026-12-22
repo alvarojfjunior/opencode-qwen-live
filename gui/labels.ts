@@ -46,6 +46,8 @@ const pt = {
   micMuted: "Microfone silenciado",
   streamError: "Áudio interrompido. Confira a conexão, Python 3, sounddevice e os dispositivos de áudio.",
   localOnly: "O modo contínuo precisa do servidor local do OpenCode.",
+  noSession: "Abra uma sessão no projeto para iniciar a chamada.",
+  unavailable: "O servidor do Qwen Live está indisponível nesta pasta. Confira se o plugin está habilitado para este projeto.",
 }
 
 const ru: typeof pt = {
@@ -96,6 +98,8 @@ const ru: typeof pt = {
   micMuted: "Микрофон приглушён",
   streamError: "Аудиосвязь прервалась. Проверьте подключение, Python 3, sounddevice и устройства звука.",
   localOnly: "Для непрерывного разговора нужен локальный сервер OpenCode.",
+  noSession: "Для звонка откройте сессию в папке проекта.",
+  unavailable: "Qwen Live недоступен в этой папке. Проверьте, подключён ли плагин в настройках проекта.",
 }
 
 const activity: Record<string, string> = {

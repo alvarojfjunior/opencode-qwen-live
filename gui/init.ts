@@ -172,6 +172,7 @@ export default plugin.defineWindow((ctx) => {
   let statusText = ""
   let callID: string | undefined
   let callSessionID: string | undefined
+  let callScope: ServerRequestOptions | undefined
   let connecting = false
   let attempt = 0
   let model = ""
@@ -240,8 +241,15 @@ export default plugin.defineWindow((ctx) => {
     rpcType?: string
   }
 
-  async function rpc<T>(method: string, input: Record<string, unknown>): Promise<T> {
-    const res = await Server.RpcAsync("qwenlive", method, input)
+  // Project plugins register RPCs per location. Keep using the original
+  // directory and server even when a tab switch triggers cleanup.
+  function scopeFor(session: Session): ServerRequestOptions {
+    return { server: session.serverId, directory: session.directory }
+  }
+
+  async function rpc<T>(method: string, input: Record<string, unknown>, scope = callScope): Promise<T> {
+    if (!scope?.directory) throw new Error(t.noSession)
+    const res = await Server.RpcAsync("qwenlive", method, input, scope)
     const body: unknown = res.json
     if (res.ok) {
       if (body && typeof body === "object" && Object.prototype.hasOwnProperty.call(body, "output")) {
@@ -258,14 +266,17 @@ export default plugin.defineWindow((ctx) => {
           : typeof res.error === "string" && res.error
             ? res.error
             : `Voice request failed (${res.status || "network error"})`
-    const failure = new Error(message) as RpcError
+    const failure = new Error(record.type === "rpc.unavailable" ? t.unavailable : message) as RpcError
     if (typeof record.type === "string") failure.rpcType = record.type
     throw failure
   }
 
   async function refreshKeyStatus() {
+    const session = Sessions.Routed()
+    if (!session?.directory) return
     try {
-      const status = await rpc<StatusResult>("status", {})
+      const status = await rpc<StatusResult>("status", {}, scopeFor(session))
+      if (disposed || Sessions.Routed()?.id !== session.id) return
       keyChecked = true
       keyReady = Boolean(status.signedIn)
       keySource = typeof status.source === "string" ? status.source : undefined
@@ -331,6 +342,7 @@ export default plugin.defineWindow((ctx) => {
     }
     callID = undefined
     callSessionID = undefined
+    callScope = undefined
     connecting = false
     pendingEvents = []
     voiceBusy = false
@@ -608,6 +620,12 @@ export default plugin.defineWindow((ctx) => {
   // ---- actions ----------------------------------------------------------------------------
   async function startCall(sessionID: string, selected: AudioMode = "manual") {
     if (disposed || connecting || callID) return
+    const session = Sessions.Routed()
+    if (!session?.directory || session.id !== sessionID) {
+      Toast.Error(t.title, t.noSession)
+      return
+    }
+    const scope = scopeFor(session)
     const handsFree = selected !== "manual"
     if (handsFree && (!offerStream || !Server.IsLocal())) {
       Toast.Error(t.title, t.localOnly)
@@ -616,6 +634,7 @@ export default plugin.defineWindow((ctx) => {
     const token = ++attempt
     mode = selected
     callSessionID = sessionID
+    callScope = scope
     connecting = true
     pendingEvents = []
     lines = []
@@ -632,7 +651,7 @@ export default plugin.defineWindow((ctx) => {
       const result = await rpc<StartResult>("start", { sessionID, handsFree })
       if (disposed || token !== attempt || !connecting) {
         // The window went away while the session was being set up: do not leave an orphan call.
-        void rpc("stop", { callID: result.callID }).catch(() => undefined)
+        void rpc("stop", { callID: result.callID }, scope).catch(() => undefined)
         return
       }
       connecting = false
@@ -676,10 +695,13 @@ export default plugin.defineWindow((ctx) => {
 
   async function stopCall() {
     const id = callID
+    const scope = callScope
     resetCall()
-    setPhase("idle", t.closed)
-    notify()
-    if (id) await rpc("stop", { callID: id }).catch(() => undefined)
+    if (!disposed) {
+      setPhase("idle", t.closed)
+      notify()
+    }
+    if (id) await rpc("stop", { callID: id }, scope).catch(() => undefined)
   }
 
   async function toggleCall(sessionID: string) {
@@ -785,6 +807,8 @@ export default plugin.defineWindow((ctx) => {
 
   Sessions.RoutedChanged.Connect((session) => {
     if (mode !== "manual" && callSessionID !== session?.id) void stopCall()
+    keyChecked = false
+    if (session) void refreshKeyStatus()
   })
   App.VisibilityChanged.Connect((visible) => {
     if (!visible && mode !== "manual") void stopCall()
@@ -1015,11 +1039,9 @@ export default plugin.defineWindow((ctx) => {
       clearTimeout(notifyTimer)
       notifyTimer = undefined
     }
-    const id = callID
-    resetCall()
-    if (id) void rpc("stop", { callID: id }).catch(() => undefined)
+    void stopCall()
   })
 
-  // Ask the server once whether a key is configured (panel hint only).
+  // Check the current project's key configuration (panel hint only).
   void refreshKeyStatus()
 })
